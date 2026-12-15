@@ -1,56 +1,80 @@
 # Onion Platform
 
-Projeto FullStack experimental com foco em privacidade, APIs e publicação de serviços através da rede Tor utilizando Onion Services.
+> **Nome proposto: Sigilo.** O projeto é uma caixa de mensagens que pode ser acessada pela rede Tor sem expor quem escreve. "Sigilo" diz isso em uma palavra. O repositório continua como `onion-platform` até a troca ser aprovada.
 
-Atualmente o backend utiliza Fastify e PostgreSQL, com acesso local pela porta `8080` e possibilidade de exposição através de um endereço `.onion`.
+API em Node.js para receber mensagens de forma privada. Quem envia recebe um código de acompanhamento de 16 caracteres e, com ele, consegue consultar a situação da mensagem depois. A API foi feita para rodar só no endereço local e ser publicada por um Onion Service do Tor, de modo que nem o servidor nem quem envia precisam de IP público.
 
-## Tecnologias
+É um projeto experimental de estudo sobre privacidade, APIs e serviços `.onion`.
 
-* Node.js
-* Fastify
-* PostgreSQL
-* Tor Onion Service
-* Postman
-* JavaScript
+## O que ele faz hoje
 
-## Estrutura atual
+- Recebe uma mensagem com título (3 a 120 caracteres) e texto (10 a 5000 caracteres), valida o formato e grava no PostgreSQL.
+- Gera um código de acompanhamento aleatório (8 bytes, em hexadecimal maiúsculo) e devolve para quem enviou.
+- Consulta a situação de uma mensagem pelo código. A resposta traz só o código, a situação e a data, nunca o conteúdo.
+- Informa se a API e o banco estão no ar.
+- Fecha as conexões com o banco de forma ordenada ao receber `SIGINT` ou `SIGTERM`.
 
-```text
-backend/
-├── src/
-│   ├── controllers/
-│   ├── database/
-│   ├── routes/
-│   ├── schemas/
-│   ├── services/
-│   └── app.js
-├── server.js
-├── package.json
-└── .env
+## Como funciona
+
+```
+Pessoa no Tor Browser
+      │  http://<endereço>.onion
+      ▼
+Tor (Onion Service)  ──encaminha──►  127.0.0.1:8080
+                                      │
+                                      ▼
+                     Fastify: rota ► controller ► service ► repository
+                                                              │
+                                                              ▼
+                                                         PostgreSQL
 ```
 
-## Executando o backend
+- `server.js` carrega o `.env`, testa o banco com `SELECT 1` e só então sobe a API em `127.0.0.1:8080`.
+- `src/app.js` monta o Fastify com as rotas de saúde e registra as rotas de mensagens.
+- `src/schemas/` valida corpo e parâmetros com JSON Schema do próprio Fastify. Campos extras são recusados.
+- `src/services/message.service.js` gera o código e define a situação inicial `received`.
+- `src/repositories/message.repository.js` fala com o banco usando consultas parametrizadas (`$1`, `$2`).
+
+## Rotas
+
+| Método | Caminho | O que faz |
+| :--- | :--- | :--- |
+| `GET` | `/` | Diz que o serviço está no ar |
+| `GET` | `/health` | Saúde da API |
+| `GET` | `/health/database` | Saúde do banco, com a hora do servidor |
+| `POST` | `/messages` | Recebe `{ "title", "message" }` e devolve `trackingCode`, `status` e `createdAt` |
+| `GET` | `/messages/:trackingCode` | Devolve a situação da mensagem ou 404 |
+
+Exemplo:
 
 ```bash
-cd backend
-npm install
-node server.js
+curl -X POST http://127.0.0.1:8080/messages \
+  -H 'Content-Type: application/json' \
+  -d '{"title":"Assunto","message":"Texto com pelo menos dez letras"}'
 ```
 
-A API ficará disponível em:
+## Rodar localmente
 
-```text
-http://127.0.0.1:8080
+Precisa de Node 20 e PostgreSQL.
+
+1. Crie a tabela (o repositório ainda não traz migração, veja os planos):
+
+```sql
+CREATE TABLE messages (
+  id            BIGSERIAL PRIMARY KEY,
+  tracking_code CHAR(16)     NOT NULL UNIQUE,
+  title         VARCHAR(120) NOT NULL,
+  message       TEXT         NOT NULL,
+  status        VARCHAR(32)  NOT NULL DEFAULT 'received',
+  created_at    TIMESTAMPTZ  NOT NULL DEFAULT now()
+);
 ```
 
-## Variáveis de ambiente
-
-Crie um arquivo `.env` dentro de `backend/`:
+2. Crie `backend/.env`:
 
 ```env
 PORT=8080
 HOST=127.0.0.1
-
 DB_HOST=127.0.0.1
 DB_PORT=5432
 DB_NAME=onion_platform
@@ -58,54 +82,53 @@ DB_USER=onion_app
 DB_PASSWORD=sua_senha
 ```
 
-O arquivo `.env` não deve ser versionado.
-
-## Rotas atuais
-
-```text
-GET /
-GET /health
-GET /health/database
-POST /messages
-GET /messages/:trackingCode
-```
-
-Exemplo:
+3. Suba:
 
 ```bash
-curl http://127.0.0.1:8080/health
+cd backend
+npm install
+node server.js
 ```
 
-Resposta:
+## Publicar como Onion Service
 
-```json
-{
-  "status": "healthy"
-}
+No `torrc` do servidor:
+
+```
+HiddenServiceDir /var/lib/tor/onion-platform/
+HiddenServicePort 80 127.0.0.1:8080
 ```
 
-## Onion Service
+Depois de reiniciar o Tor, o endereço fica em `/var/lib/tor/onion-platform/hostname`. As chaves dessa pasta nunca vão para o repositório.
 
-A aplicação é executada somente em:
+## O que ele não faz
 
-```text
-127.0.0.1:8080
-```
+- **Ninguém lê as mensagens ainda.** Não existe painel nem rota para quem recebe. Elas só ficam gravadas no banco.
+- **A situação nunca muda.** Toda mensagem fica como `received` para sempre.
+- **Não protege contra abuso.** Não há limite de envios nem captcha, então um robô pode encher o banco.
+- **Não cifra o conteúdo no banco.** Quem tiver acesso ao PostgreSQL lê tudo.
+- **Não tem testes.** O CI só confere se os arquivos `.js` têm sintaxe válida.
+- **Não cria a tabela sozinho.** Falta migração.
+- **Não tem frontend.** É só API.
 
-O Tor Onion Service é responsável por encaminhar as requisições da rede Tor para a aplicação local.
+## Planos atuais
 
-As chaves privadas do Onion Service não fazem parte deste repositório e nunca devem ser publicadas.
+Cada item tem uma issue aberta.
 
-## Status
+- Migração para criar a tabela `messages`.
+- Limite de envios por intervalo de tempo.
+- Parar de registrar o código de acompanhamento nos logs.
+- Tratamento centralizado de erros e respostas no mesmo formato.
+- Testes automatizados das rotas.
+- Docker Compose com API, banco e Tor.
 
-Em desenvolvimento.
+## Planos futuros
 
-Próximas etapas:
+- Painel protegido para quem recebe ler, responder e mudar a situação das mensagens.
+- Conteúdo cifrado no banco com a chave pública de quem recebe.
+- Página simples em HTML sem JavaScript, para funcionar no Tor Browser no modo mais seguro.
+- Resposta de quem recebe visível para quem enviou, usando o mesmo código.
 
-* Persistência das mensagens no PostgreSQL
-* Repository layer
-* Tratamento centralizado de erros
-* Docker
-* Nginx
-* Frontend
-* Testes automatizados
+## Tecnologias
+
+Node.js 20, Fastify 5, PostgreSQL (`pg`), dotenv e Tor Onion Service.
